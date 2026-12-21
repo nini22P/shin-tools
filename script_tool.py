@@ -9,9 +9,9 @@ import sys
 from typing import Any, Optional
 
 SEP: str = "⭕"
-RUBY_REGEX: str = r'@b([^@.]+)\.@<([^@>]+)@>'
+RUBY_REGEX: str = r'@b([^@.]+)\.@<([^@>]+)@>\.?'
 ARG_REGEX: str = r'@[abcopsuvwxz][^@\n\r.]*\.'
-NO_ARG_REGEX: str = r'@[+-/<>[\]ekrtyi{|}]'
+NO_ARG_REGEX: str = r'@>\.|@[+-/<>[\]ekrtyi{|}]'
 CODE_REGEX: str = f'({ARG_REGEX}|{NO_ARG_REGEX})'
 
 RUBY_PATTERN = re.compile(RUBY_REGEX)
@@ -46,6 +46,11 @@ def _unescaped_to_escaped(text: str) -> str:
                 i = j + 1
                 continue
 
+        if c == '>' and i + 1 < n and text[i + 1] == '.':
+            result.append('@>.')
+            i += 2
+            continue
+
         if c in "+-/<>[]ekrtyi{|}":
             result.append(f"@{c}")
             i += 1
@@ -77,6 +82,11 @@ def _escaped_to_unescaped(text: str) -> str:
                     result.append(f"{cmd}{arg}.")
                     i = j + 1
                     continue
+
+            if cmd == '>' and i + 2 < n and text[i + 2] == '.':
+                result.append('>.')
+                i += 3
+                continue
 
             if cmd in "+-/<>[]ekrtyi{|}":
                 result.append(cmd)
@@ -550,17 +560,18 @@ if __name__ == "__main__":
             cmd_import(mains[0], args.text, escaped)
         elif args.cmd == 'test': 
             cmd_test(mains[0], escaped)
-    elif len(mains) == 2:
+    elif len(mains) >= 2:
+        if args.cmd != 'import' and len(mains) > 2:
+            print(f"{args.cmd} supports 1 or 2 files (comma-separated); import supports 2 or more")
+            sys.exit(1)
         if len(fmts) == 1:
-            fmts = [fmts[0], fmts[0]]
-        if len(fmts) != 2:
-            print("Dual files require 1 or 2 format values")
+            fmts = fmts * len(mains)
+        if len(fmts) != len(mains):
+            print(f"Expected 1 or {len(mains)} format values, got {len(fmts)}")
             sys.exit(1)
         suffixes: list[str] = args.suffix.split(',') if args.suffix else []
-        if len(suffixes) == 1:
-            suffixes = [suffixes[0], suffixes[0]]
-        if len(suffixes) != 2:
-            print("Dual files require --suffix with 2 comma-separated values (e.g. --suffix hou,sui)")
+        if len(suffixes) != len(mains):
+            print(f"Expected --suffix with {len(mains)} comma-separated values (e.g. --suffix hou,sui,matsuri)")
             sys.exit(1)
         if args.cmd == 'export': 
             cmd_duel_export(mains, fmts, args.text, suffixes)
@@ -569,5 +580,5 @@ if __name__ == "__main__":
         elif args.cmd == 'test': 
             cmd_duel_test(mains, fmts, suffixes)
     else:
-        print("--main supports 1 or 2 files (comma-separated)")
+        print("--main must not be empty")
         sys.exit(1)
