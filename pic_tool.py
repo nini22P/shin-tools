@@ -34,10 +34,10 @@ def detect_pic_version(file_path: str) -> int:
     with open(file_path, 'rb') as f:
         magic = f.read(4)
         if magic != b'PIC4':
-            raise ValueError("Not a PIC4 file")
+            raise ValueError(f"{os.path.abspath(file_path)}: Not a PIC4 file")
         buf = f.read(8)
         if len(buf) < 8:
-            raise ValueError("File too small")
+            raise ValueError(f"{os.path.abspath(file_path)}: File too small")
         val0, val1 = struct.unpack("<II", buf)
         if val1 == size:
             return val0
@@ -459,6 +459,48 @@ def build_layout_map(orig_paths: list[str]) -> dict[str, _PicLayout]:
     return layout_map
 
 
+def _crop_clamp(img: Image.Image, x: int, y: int, w: int, h: int) -> Image.Image:
+    """Crop (x, y, x+w, y+h) from img, replicating nearest edge pixels when out of bounds."""
+    iw, ih = img.size
+    if x >= 0 and y >= 0 and x + w <= iw and y + h <= ih:
+        return img.crop((x, y, x + w, y + h))
+
+    tile = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    cx0 = max(0, x)
+    cy0 = max(0, y)
+    cx1 = min(iw, x + w)
+    cy1 = min(ih, y + h)
+    if cx0 >= cx1 or cy0 >= cy1:
+        return tile
+
+    sub = img.crop((cx0, cy0, cx1, cy1))
+    dx = cx0 - x
+    dy = cy0 - y
+    tile.paste(sub, (dx, dy))
+
+    if dx > 0:
+        col = sub.crop((0, 0, 1, sub.height))
+        for px in range(dx):
+            tile.paste(col, (px, dy))
+    right_x = dx + sub.width
+    if right_x < w:
+        col = sub.crop((sub.width - 1, 0, sub.width, sub.height))
+        for px in range(right_x, w):
+            tile.paste(col, (px, dy))
+
+    if dy > 0:
+        row = tile.crop((0, dy, w, dy + 1))
+        for py in range(dy):
+            tile.paste(row, (0, py))
+    bot_y = dy + sub.height
+    if bot_y < h:
+        row = tile.crop((0, bot_y - 1, w, bot_y))
+        for py in range(bot_y, h):
+            tile.paste(row, (0, py))
+
+    return tile
+
+
 def _pack(
     png_path: str,
     output_path: str,
@@ -504,7 +546,7 @@ def _pack(
 
     for info in entries:
         tw, th = info['w'], info['h']
-        tile = img.crop((info['x'], info['y'], info['x'] + tw, info['y'] + th))
+        tile = _crop_clamp(img, info['x'], info['y'], tw, th)
         pixels = tile.tobytes()
 
         tile_flags = info['tile_flags']
@@ -519,7 +561,12 @@ def _pack(
                     encoded_bytes = encode_diff_block(pixels, tw, th)
                     tile_flags = 1
         else:
-            encoded_bytes = encode_dict_block(pixels, tw, th, tile_flags, do_swap=fmt.do_swap)
+            try:
+                encoded_bytes = encode_dict_block(pixels, tw, th, tile_flags, do_swap=fmt.do_swap)
+            except ValueError as e:
+                raise ValueError(
+                    f"{os.path.abspath(png_path)}: tile ({info['x']},{info['y']}) {tw}x{th}: {e}"
+                ) from e
 
         compressed = fmt.compress(encoded_bytes)
         comp_size = len(compressed) if len(compressed) < len(encoded_bytes) else 0
@@ -830,7 +877,7 @@ def unpack_pic(file_path: str, output_path: str) -> bool:
 
     fmt = _FMTS.get(version)
     if fmt is None:
-        print(f"[skip] unsupported PIC version: {version}")
+        print(f"[skip] {os.path.abspath(file_path)}: unsupported PIC version: {version}")
         return False
     return _unpack(file_path, output_path, fmt)
 
@@ -844,7 +891,7 @@ def pack_pic(
 ) -> bool:
     fmt = _FMTS.get(pic_version)
     if fmt is None:
-        print(f"[skip] unsupported PIC version: {pic_version}")
+        print(f"[skip] {os.path.abspath(png_path)}: unsupported PIC version: {pic_version}")
         return False
     return _pack(png_path, output_path, fmt, origin, layout)
 
@@ -882,12 +929,19 @@ def unpack(input_path: str, output_path: str) -> None:
             with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
                 fut_to_src = {executor.submit(unpack_pic, src, dst): src for src, dst in tasks}
                 for fut in as_completed(fut_to_src):
-                    if fut.result():
-                        count += 1
+                    src = fut_to_src[fut]
+                    try:
+                        if fut.result():
+                            count += 1
+                    except Exception as e:
+                        raise RuntimeError(f"Failed to unpack {os.path.abspath(src)}: {e}") from e
         else:
             for src, dst in tasks:
-                if unpack_pic(src, dst):
-                    count += 1
+                try:
+                    if unpack_pic(src, dst):
+                        count += 1
+                except Exception as e:
+                    raise RuntimeError(f"Failed to unpack {os.path.abspath(src)}: {e}") from e
 
         print(f"processed: {count} file(s)")
 
@@ -947,12 +1001,19 @@ def pack(
                     for png, dst, layout in tasks
                 }
                 for fut in as_completed(fut_to_name):
-                    if fut.result():
-                        count += 1
+                    png = fut_to_name[fut]
+                    try:
+                        if fut.result():
+                            count += 1
+                    except Exception as e:
+                        raise RuntimeError(f"Failed to pack {os.path.abspath(png)}: {e}") from e
         else:
             for png, dst, layout in tasks:
-                if pack_pic(png, dst, pic_version, None, layout):
-                    count += 1
+                try:
+                    if pack_pic(png, dst, pic_version, None, layout):
+                        count += 1
+                except Exception as e:
+                    raise RuntimeError(f"Failed to pack {os.path.abspath(png)}: {e}") from e
 
         print(f"processed: {count} file(s)")
 
