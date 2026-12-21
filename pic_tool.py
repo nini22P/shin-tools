@@ -5,16 +5,17 @@ import struct
 import os
 import binascii
 import argparse
-from io import BytesIO
 from typing import Optional, Callable, NamedTuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from functools import partial
 from PIL import Image
-import pngquant_py
+import imagequant
 
 import lz77
 import lz77_v0
+import lzs2
+import txa_tool
 
 
 GRID_W = 256
@@ -24,9 +25,8 @@ TILE_H = 130
 
 
 def quantize_rgba(png_path: str) -> Image.Image:
-    with open(png_path, "rb") as f:
-        out = pngquant_py.quantize(f.read(), speed=1)
-    return Image.open(BytesIO(out)).convert("RGBA")
+    img = Image.open(png_path).convert("RGBA")
+    return imagequant.quantize_pil_image(img, dithering_level=1.0, max_colors=256).convert("RGBA")
 
 
 def detect_pic_version(file_path: str) -> int:
@@ -355,6 +355,19 @@ _FMTS: dict[int, _PicFmt] = {
 }
 
 
+class _PicTile(NamedTuple):
+    x: int
+    y: int
+    w: int
+    h: int
+    tile_flags: int
+    op_verts: int
+    tr_verts: int
+    offset_x: int
+    offset_y: int
+    mask_bytes: bytes
+
+
 class _PicLayout(NamedTuple):
     canvas_w: int
     canvas_h: int
@@ -365,6 +378,8 @@ class _PicLayout(NamedTuple):
     width: int
     height: int
     pid: Optional[int] = None
+    hdr_flags: int = 1
+    tiles: tuple[_PicTile, ...] = ()
 
 
 def _read_pic_layout(file_path: str) -> Optional[_PicLayout]:
@@ -383,10 +398,10 @@ def _read_pic_layout(file_path: str) -> Optional[_PicLayout]:
                 return None
             fields = struct.unpack(fmt.hdr_fmt, hdr)
             if fmt.version == 0:
-                _, origin_x, origin_y, canvas_w, canvas_h, _f20, entry_count = fields
+                _, origin_x, origin_y, canvas_w, canvas_h, hdr_flags, entry_count = fields
                 pid = None
             else:
-                _version, _file_size, origin_x, origin_y, canvas_w, canvas_h, _f20, entry_count, pid = fields
+                _version, _file_size, origin_x, origin_y, canvas_w, canvas_h, hdr_flags, entry_count, pid = fields
 
             entry_size = struct.calcsize(fmt.entry_fmt)
             entries = []
@@ -401,7 +416,7 @@ def _read_pic_layout(file_path: str) -> Optional[_PicLayout]:
     file_size = os.path.getsize(file_path)
     left = top = 10 ** 9
     right = bottom = -1
-    found = False
+    tiles: list[_PicTile] = []
     with open(file_path, "rb") as f:
         for e in entries:
             if not fmt.entry_has_size:
@@ -422,20 +437,21 @@ def _read_pic_layout(file_path: str) -> Optional[_PicLayout]:
                 if len(frag_hdr) < 20:
                     continue
                 h = struct.unpack(fmt.frag_fmt, frag_hdr)
-                tw, th = h[6], h[7]
+                tile_flags, op_verts, tr_verts, _align, frag_ox, frag_oy, tw, th = h[:8]
+                mask_bytes = f.read((op_verts + tr_verts) * 8)
             except OSError:
                 continue
+            tiles.append(_PicTile(x, y, tw, th, tile_flags, op_verts, tr_verts, frag_ox, frag_oy, mask_bytes))
             left = min(left, x)
             top = min(top, y)
             right = max(right, x + tw)
             bottom = max(bottom, y + th)
-            found = True
 
-    if not found:
+    if not tiles:
         return None
     right = min(right, canvas_w)
     bottom = min(bottom, canvas_h)
-    return _PicLayout(canvas_w, canvas_h, origin_x, origin_y, left, top, right - left, bottom - top, pid)
+    return _PicLayout(canvas_w, canvas_h, origin_x, origin_y, left, top, right - left, bottom - top, pid, hdr_flags, tuple(tiles))
 
 
 def build_layout_map(orig_paths: list[str]) -> dict[str, _PicLayout]:
@@ -535,8 +551,25 @@ def _pack(
         if colors is None or len(colors) > 256:
             img = quantize_rgba(png_path)
 
-    entries = slice_entries(img, crop=not is_actual_size,
-                            canvas_w=canvas_w, canvas_h=canvas_h, offset_x=offset_x, offset_y=offset_y)
+    if layout is not None and layout.tiles:
+        entries = [
+            {
+                'x': t.x - offset_x,
+                'y': t.y - offset_y,
+                'w': t.w,
+                'h': t.h,
+                'tile_flags': t.tile_flags,
+                'op_verts': t.op_verts,
+                'tr_verts': t.tr_verts,
+                'offset_x': t.offset_x,
+                'offset_y': t.offset_y,
+                'mask_bytes': t.mask_bytes,
+            }
+            for t in layout.tiles
+        ]
+    else:
+        entries = slice_entries(img, crop=not is_actual_size,
+                                canvas_w=canvas_w, canvas_h=canvas_h, offset_x=offset_x, offset_y=offset_y)
     fragments: list[dict] = []
     pid_data = bytearray()
     if origin is None:
@@ -551,15 +584,18 @@ def _pack(
 
         tile_flags = info['tile_flags']
         if fmt.allow_diff_fallback:
-            try:
-                encoded_bytes = encode_dict_block(pixels, tw, th, tile_flags, do_swap=False)
-            except ValueError:
+            if tile_flags & 2:
                 try:
-                    encoded_bytes = encode_dict_block(pixels, tw, th, 2, do_swap=False)
-                    tile_flags = 2
+                    encoded_bytes = encode_dict_block(pixels, tw, th, tile_flags, do_swap=False)
                 except ValueError:
-                    encoded_bytes = encode_diff_block(pixels, tw, th)
-                    tile_flags = 1
+                    try:
+                        encoded_bytes = encode_dict_block(pixels, tw, th, 2, do_swap=False)
+                        tile_flags = 2
+                    except ValueError:
+                        encoded_bytes = encode_diff_block(pixels, tw, th)
+                        tile_flags = 1
+            else:
+                encoded_bytes = encode_diff_block(pixels, tw, th)
         else:
             try:
                 encoded_bytes = encode_dict_block(pixels, tw, th, tile_flags, do_swap=fmt.do_swap)
@@ -580,8 +616,12 @@ def _pack(
         frag.extend(struct.pack(fmt.frag_fmt,
             tile_flags, info['op_verts'], info['tr_verts'], alignment,
             info['offset_x'], info['offset_y'], tw, th, comp_size))
-        mask_rect = struct.pack("<HHHH", 0, 0, tw - 2, th - 2)
-        frag.extend(mask_rect * vert_count)
+        mask_bytes = info.get('mask_bytes')
+        if mask_bytes is not None and len(mask_bytes) == vert_count * 8:
+            frag.extend(mask_bytes)
+        else:
+            mask_rect = struct.pack("<HHHH", 0, 0, tw - 2, th - 2)
+            frag.extend(mask_rect * vert_count)
         frag.extend(b'\x00' * data_align)
         frag.extend(compressed if comp_size > 0 else encoded_bytes)
 
@@ -625,10 +665,11 @@ def _pack(
     else:
         pid = 0
 
+    hdr_flags = layout.hdr_flags if layout is not None else 1
     if fmt.version == 0:
-        hdr_bytes = struct.pack(fmt.hdr_fmt, file_size, origin_x, origin_y, canvas_w, canvas_h, 1, len(fragments))
+        hdr_bytes = struct.pack(fmt.hdr_fmt, file_size, origin_x, origin_y, canvas_w, canvas_h, hdr_flags, len(fragments))
     else:
-        hdr_bytes = struct.pack(fmt.hdr_fmt, fmt.version, file_size, origin_x, origin_y, canvas_w, canvas_h, 1, len(fragments), pid)
+        hdr_bytes = struct.pack(fmt.hdr_fmt, fmt.version, file_size, origin_x, origin_y, canvas_w, canvas_h, hdr_flags, len(fragments), pid)
     out[4:4 + hdr_field_size] = hdr_bytes
 
     # Write entry table
@@ -868,7 +909,131 @@ def _unpack(file_path: str, output_path: str, fmt: _PicFmt) -> bool:
         return processed > 0
 
 
+def _is_pic2_bytes(data: bytes) -> bool:
+    return len(data) >= 0x20 and data[:8] == b"PIC2PS2 "
+
+
+def _is_pic2_file(file_path: str) -> bool:
+    try:
+        with open(file_path, "rb") as f:
+            return _is_pic2_bytes(f.read(0x20))
+    except OSError:
+        return False
+
+
+def _csm1_swap_idx(i: int) -> int:
+    return (i & ~0x18) | ((i & 0x08) << 1) | ((i & 0x10) >> 1)
+
+
+def _unpack_pic2(file_path: str, output_path: str) -> bool:
+    with open(file_path, "rb") as f:
+        data = f.read()
+    if not _is_pic2_bytes(data):
+        print(f"[skip] {os.path.abspath(file_path)}: not a valid PIC2PS2 file")
+        return False
+
+    _fsize, _ox, _oy, cw, ch, _flags, pal_off, cnt = struct.unpack_from("<IHHHHIII", data, 8)
+    raw_pal = data[pal_off:pal_off + 1024]
+    pal: list[tuple[int, int, int, int]] = []
+    for i in range(256):
+        si = _csm1_swap_idx(i)
+        r, g, b, a = raw_pal[si * 4:si * 4 + 4]
+        pal.append((r, g, b, min(255, (a * 255 + 64) // 128)))
+
+    img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    processed = 0
+    for i in range(cnt):
+        x, y, w, h, off, csz = struct.unpack_from("<HHHHII", data, 0x20 + i * 16)
+        if csz == 0:
+            indices = data[off:off + w * h]
+        else:
+            indices = lzs2.decompress_raw(data[off:off + csz], w * h)
+        if len(indices) < w * h:
+            print(f"[warn] {os.path.abspath(file_path)}: fragment {i} truncated ({len(indices)}/{w * h})")
+            continue
+        tile = Image.new("RGBA", (w, h))
+        tile.putdata([pal[idx] for idx in indices[:w * h]])
+        img.paste(tile, (x, y))
+        processed += 1
+
+    out_dir = os.path.dirname(output_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    img.save(output_path)
+    if processed < cnt:
+        print(f"[PIC2] {os.path.abspath(file_path)} -> {os.path.abspath(output_path)}  [{processed}/{cnt} fragments, some skipped]")
+    else:
+        print(f"[PIC2] {os.path.abspath(file_path)} -> {os.path.abspath(output_path)}")
+    return processed > 0
+
+
+def _pack_pic2(png_path: str, output_path: str, orig_path: str) -> bool:
+    with open(orig_path, "rb") as f:
+        orig_data = f.read()
+    if not _is_pic2_bytes(orig_data):
+        print(f"[skip] {os.path.abspath(orig_path)}: not a valid PIC2PS2 file")
+        return False
+
+    _fsize, ox, oy, cw, ch, flags, _pal_off, cnt = struct.unpack_from("<IHHHHIII", orig_data, 8)
+    tiles: list[tuple[int, int, int, int]] = [
+        struct.unpack_from("<HHHH", orig_data, 0x20 + i * 16) for i in range(cnt)
+    ]
+
+    img = Image.open(png_path).convert("RGBA")
+    if img.size != (cw, ch):
+        print(f"[skip] {os.path.abspath(png_path)}: image size {img.width}x{img.height} does not match original {cw}x{ch}")
+        return False
+
+    palette, indices = txa_tool._quantize_for_palette(img, 256)
+    raw_pal = bytearray(1024)
+    for i in range(256):
+        si = _csm1_swap_idx(i)
+        r, g, b, a = palette[i]
+        raw_pal[si * 4] = r
+        raw_pal[si * 4 + 1] = g
+        raw_pal[si * 4 + 2] = b
+        raw_pal[si * 4 + 3] = min(0x80, (a * 128 + 127) // 255)
+
+    pal_off = 0x20 + cnt * 16
+    out = bytearray(pal_off)
+    out.extend(raw_pal)
+
+    entry_records: list[tuple[int, int, int, int, int, int]] = []
+    for x, y, w, h in tiles:
+        pad = (-len(out)) & 0x0F
+        if pad:
+            out.extend(b"\x00" * pad)
+        tile_idx = bytearray(w * h)
+        for ty in range(h):
+            src_row = (y + ty) * cw + x
+            dst_row = ty * w
+            tile_idx[dst_row:dst_row + w] = indices[src_row:src_row + w]
+        comp = lzs2.compress_raw(bytes(tile_idx))
+        data_off = len(out)
+        if len(comp) < len(tile_idx):
+            out.extend(comp)
+            entry_records.append((x, y, w, h, data_off, len(comp)))
+        else:
+            out.extend(tile_idx)
+            entry_records.append((x, y, w, h, data_off, 0))
+
+    struct.pack_into("<4s4sIHHHHIII", out, 0, b"PIC2", b"PS2 ", len(out), ox, oy, cw, ch, flags, pal_off, cnt)
+    for i, rec in enumerate(entry_records):
+        struct.pack_into("<HHHHII", out, 0x20 + i * 16, *rec)
+
+    out_dir = os.path.dirname(output_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(output_path, "wb") as f:
+        f.write(out)
+
+    print(f"[PIC2] {os.path.abspath(png_path)} -> {os.path.abspath(output_path)}")
+    return True
+
+
 def unpack_pic(file_path: str, output_path: str) -> bool:
+    if _is_pic2_file(file_path):
+        return _unpack_pic2(file_path, output_path)
     try:
         version = detect_pic_version(file_path)
     except (ValueError, OSError) as e:
@@ -946,26 +1111,46 @@ def unpack(input_path: str, output_path: str) -> None:
         print(f"processed: {count} file(s)")
 
 
+def _build_orig_path_map(orig_paths: list[str]) -> dict[str, str]:
+    path_map: dict[str, str] = {}
+    for p in orig_paths:
+        if os.path.isfile(p):
+            path_map[os.path.basename(p).replace("\\", "/")] = p
+        elif os.path.isdir(p):
+            for root, _dirs, files in os.walk(p):
+                for file in files:
+                    if file.lower().endswith(".pic"):
+                        full = os.path.join(root, file)
+                        rel = os.path.relpath(full, p).replace("\\", "/")
+                        path_map[rel] = full
+    return path_map
+
+
 def pack(
     input_path: str,
     output_path: str,
-    pic_version: int = 1,
     orig: Optional[list[str]] = None,
 ) -> None:
     abs_input = os.path.abspath(input_path)
-    layout_map = build_layout_map(orig or [])
+    orig_list = orig or []
+    orig_path_map = _build_orig_path_map(orig_list)
+    layout_map = build_layout_map(orig_list)
 
     if os.path.isfile(abs_input):
         out_path = output_path
         name = os.path.splitext(os.path.basename(abs_input))[0]
         if not output_path.endswith(".pic"):
             out_path = os.path.join(output_path, name + ".pic")
-        if len(orig) != 1 or not os.path.isfile(orig[0]):
+        if len(orig_list) != 1 or not os.path.isfile(orig_list[0]):
             print(f"[skip] single file input requires --orig to be a single .pic file")
             return
-        layout = _read_pic_layout(orig[0])
+        if _is_pic2_file(orig_list[0]):
+            _pack_pic2(abs_input, out_path, orig_list[0])
+            return
+        pic_version = detect_pic_version(orig_list[0])
+        layout = _read_pic_layout(orig_list[0])
         if layout is None:
-            print(f"[warn] failed to read layout from {orig[0]}; "
+            print(f"[warn] failed to read layout from {orig_list[0]}; "
                   f"canvas will be the PNG size (merged images will be misplaced)")
         pack_pic(abs_input, out_path, pic_version, None, layout)
 
@@ -987,18 +1172,28 @@ def pack(
                     else:
                         dst = os.path.join(output_dir, rel, name + ".pic")
                         key = os.path.join(rel, name + ".pic").replace("\\", "/")
+                    orig_file = orig_path_map.get(key)
+                    if orig_file is None:
+                        print(f"[skip] no original .pic found in --orig for {key}")
+                        continue
+                    if _is_pic2_file(orig_file):
+                        tasks.append(("pic2", src, dst, orig_file, None, None))
+                        continue
                     layout = layout_map.get(key) if layout_map else None
                     if layout is None:
                         print(f"[warn] no original layout found for {key}; "
                               f"canvas will be the PNG size (merged images will be misplaced), pass --orig to fix")
-                    tasks.append((src, dst, layout))
+                    ver = detect_pic_version(orig_file)
+                    tasks.append(("pic4", src, dst, orig_file, ver, layout))
 
         count = 0
         if len(tasks) > 1:
             with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
                 fut_to_name = {
-                    executor.submit(pack_pic, png, dst, pic_version, None, layout): png
-                    for png, dst, layout in tasks
+                    executor.submit(_pack_pic2, png, dst, orig_file)
+                    if kind == "pic2"
+                    else executor.submit(pack_pic, png, dst, ver, None, layout): png
+                    for kind, png, dst, orig_file, ver, layout in tasks
                 }
                 for fut in as_completed(fut_to_name):
                     png = fut_to_name[fut]
@@ -1008,9 +1203,10 @@ def pack(
                     except Exception as e:
                         raise RuntimeError(f"Failed to pack {os.path.abspath(png)}: {e}") from e
         else:
-            for png, dst, layout in tasks:
+            for kind, png, dst, orig_file, ver, layout in tasks:
                 try:
-                    if pack_pic(png, dst, pic_version, None, layout):
+                    ok = _pack_pic2(png, dst, orig_file) if kind == "pic2" else pack_pic(png, dst, ver, None, layout)
+                    if ok:
                         count += 1
                 except Exception as e:
                     raise RuntimeError(f"Failed to pack {os.path.abspath(png)}: {e}") from e
@@ -1029,8 +1225,7 @@ if __name__ == "__main__":
     pack_p = sub.add_parser("pack", help="Convert PNG to PIC")
     pack_p.add_argument("-i", "--input", required=True, help="Input .png file or directory")
     pack_p.add_argument("-o", "--output", required=True, help="Output .pic file or directory")
-    pack_p.add_argument("-v", "--version", type=int, choices=[0, 1, 2, 3], required=True, help="PIC version: 0, 1, 2, 3")
-    pack_p.add_argument("--orig", required=True, help="Original .pic file or directory for layout reference")
+    pack_p.add_argument("--orig", required=True, help="Original .pic file or directory for format/layout reference")
 
     args = parser.parse_args()
 
@@ -1038,6 +1233,6 @@ if __name__ == "__main__":
         unpack(args.input, args.output)
     elif args.command == "pack":
         orig_list = [s.strip() for s in args.orig.split(",") if s.strip()] if args.orig else None
-        pack(args.input, args.output, args.version, orig_list)
+        pack(args.input, args.output, orig_list)
     else:
         parser.print_help()
