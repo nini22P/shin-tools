@@ -1,9 +1,10 @@
-import csv
-import os
-import json
-import struct
 import argparse
-from typing import Generator, Dict, Set, Tuple, Optional
+import csv
+import json
+import os
+import struct
+import sys
+from typing import Dict, Generator, Optional, Set, Tuple
 
 
 def _resolve(base_dir: str, path: str) -> str:
@@ -24,21 +25,25 @@ def load_config(config_path: str) -> dict:
         csv_cfg['output'] = _resolve(base_dir, csv_cfg['output'])
     return cfg
 
-def sjis_generator() -> Generator[int, None, None]:
+def sjis_generator(include_halfwidth_kana: bool = True) -> Generator[int, None, None]:
     for c in range(0x20, 0x7F + 1):
         yield c
-    for c in range(0xA0, 0xDF + 1):
-        yield c
+    if include_halfwidth_kana:
+        for c in range(0xA0, 0xDF + 1):
+            yield c
 
     for high in range(0x81, 0xA0):
         for low in range(0x40, 0xFD):
-            if low == 0x7F: continue
+            if low == 0x7F:
+                continue
             yield (high << 8) | low
 
     for high in range(0xE0, 0xEF):
         for low in range(0x40, 0xFD):
-            if low == 0x7F: continue
+            if low == 0x7F:
+                continue
             yield (high << 8) | low
+
 
 def parse_fnt_inventory(fnt_path: str) -> Tuple[Optional[str], Dict[str, int]]:
     if not os.path.exists(fnt_path):
@@ -48,44 +53,47 @@ def parse_fnt_inventory(fnt_path: str) -> Tuple[Optional[str], Dict[str, int]]:
     with open(fnt_path, 'rb') as f:
         data = f.read()
 
-    if data[0:4] != b'FNT4':
-        print("Invalid FNT4 magic header.")
-        return None, {}
-
-    if data[0x4:0x8] == b"\x01\x00\x00\x00":
-        version = 'v1'
-    elif data[0xC:0x10] == b"\x00\x00\x00\x00":
-        version = 'v0'
+    magic = data[0:4]
+    if magic == b'FNT ':
+        version = 'FNT V0'
+    elif magic == b'FNT4':
+        if data[0x4:0x8] == b"\x01\x00\x00\x00":
+            version = 'FNT4 V1'
+        elif data[0xC:0x10] == b"\x00\x00\x00\x00":
+            version = 'FNT4 V0'
+        else:
+            print("Unknown FNT4 version.")
+            return None, {}
     else:
-        print("Unknown FNT version.")
+        print(f"Invalid FNT magic header: {magic!r}")
         return None, {}
 
-    print(f"Detected FNT4 Version: {version}")
+    print(f"Detected Font Version: {version}")
 
     first_glyph_offset = struct.unpack('<I', data[0x10:0x14])[0]
     num_chars = (first_glyph_offset - 0x10) // 4
-    
+
     inventory: Dict[str, int] = {}
     seen_offsets: Set[int] = set()
-    
+
     print(f"  Scanning {num_chars} entries in character table...")
 
-    if version == 'v0':
-        gen = sjis_generator()
+    if version in ('FNT V0', 'FNT4 V0'):
+        gen = sjis_generator(include_halfwidth_kana=(version == 'FNT4 V0'))
         for i in range(num_chars):
             offset = struct.unpack('<I', data[0x10 + i*4 : 0x14 + i*4])[0]
-            
+
             try:
                 code = next(gen)
             except StopIteration:
                 break
-            
+
             if offset >= len(data) or offset < 0x10:
                 continue
 
             if offset in seen_offsets:
                 continue
-            
+
             seen_offsets.add(offset)
 
             try:
@@ -94,10 +102,10 @@ def parse_fnt_inventory(fnt_path: str) -> Tuple[Optional[str], Dict[str, int]]:
                 else:
                     char_obj = code.to_bytes(2, 'big').decode('shift_jis')
                 inventory[char_obj] = code
-            except:
+            except UnicodeDecodeError:
                 continue
 
-    else: # v1 (Unicode)
+    else:  # FNT4 V1 (Unicode)
         for i in range(num_chars):
             offset = struct.unpack('<I', data[0x10 + i*4 : 0x14 + i*4])[0]
 
@@ -135,7 +143,7 @@ def main() -> None:
     _version, font_inventory = parse_fnt_inventory(cfg['fnt_path'])
     if not font_inventory:
         print("Failed to load font inventory.")
-        return
+        sys.exit(1)
         
     needed_chars: Set[str] = set() 
     chars_in_csv: Set[str] = set() 
