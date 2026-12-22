@@ -542,16 +542,20 @@ def _pack_txa4(source_dir: str, output_path: str, orig_raw: bytes, fmt: str) -> 
         print("[error] no entries in original TXA")
         return False
 
-    entries: list[tuple[int, int, str, Image.Image]] = []
+    entries: list[tuple[int, int, str, Image.Image, bool]] = []
+    replaced = 0
     reused = 0
     for orig_entry in orig_entries:
         png_path = os.path.join(source_dir, f"{orig_entry.name}.png")
         if os.path.isfile(png_path):
             img = Image.open(png_path).convert("RGBA")
+            replaced += 1
+            is_replaced = True
         else:
             img = _decode_txa4_image(orig_raw, spec, orig_indexed, orig_entry)
             reused += 1
-        entries.append((orig_entry.idx, orig_entry.virtual_idx, orig_entry.name, img))
+            is_replaced = False
+        entries.append((orig_entry.idx, orig_entry.virtual_idx, orig_entry.name, img, is_replaced))
 
     if spec.force_palette:
         use_dict = True
@@ -560,10 +564,10 @@ def _pack_txa4(source_dir: str, output_path: str, orig_raw: bytes, fmt: str) -> 
         use_dict = all(eligible_for_dict(e[3]) for e in entries)
         mode_str = "palette" if use_dict else "diff"
 
-    print(f"[{fmt}] {os.path.abspath(source_dir)} -> {os.path.abspath(output_path)}  [{mode_str}, {len(entries)} textures, kept={reused}]")
+    print(f"[{fmt}] {os.path.abspath(source_dir)} -> {os.path.abspath(output_path)}  [{mode_str}, {len(entries)} textures]")
 
     head_size = 32
-    for _, _, name, _ in entries:
+    for _, _, name, _, _ in entries:
         entry_size = (spec.entry_hdr_size + len(name.encode("utf-8")) + 1 + 3) & ~3
         head_size += entry_size
     head_size = (head_size + 15) & ~15
@@ -575,7 +579,7 @@ def _pack_txa4(source_dir: str, output_path: str, orig_raw: bytes, fmt: str) -> 
 
         packed_entries: list[_Txa4PackedEntry] = []
         max_decomp_size = 0
-        for i, (_idx, virtual_idx, name, img) in enumerate(entries):
+        for idx, virtual_idx, name, img, is_replaced in entries:
             pos = f.tell()
             pad = (-pos) & 15
             if pad:
@@ -598,7 +602,8 @@ def _pack_txa4(source_dir: str, output_path: str, orig_raw: bytes, fmt: str) -> 
                 decomp_size=decomp_size,
             ))
             max_decomp_size = max(max_decomp_size, decomp_size)
-            print(f"  [{i:03}] {name} ({img.width}x{img.height})")
+            status = "replaced" if is_replaced else "kept orig"
+            print(f"  [{idx:03}] {name} ({img.width}x{img.height}) [{status}]")
 
         end_pos = f.tell()
         end_pad = (-end_pos) & 15
@@ -611,6 +616,7 @@ def _pack_txa4(source_dir: str, output_path: str, orig_raw: bytes, fmt: str) -> 
         for info in packed_entries:
             f.write(_pack_txa4_entry(spec, info))
 
+    print(f"  Done: replaced={replaced}, kept={reused}, size={file_size} bytes")
     return True
 
 
