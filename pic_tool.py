@@ -88,7 +88,6 @@ class _PicLayout:
     height: int
     pid: int | None = None
     hdr_flags: int = 1
-    tiles: tuple[_PicTile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -494,30 +493,26 @@ def _read_pic4_layout(data: bytes, spec: _Pic4Spec) -> _PicLayout | None:
     hdr, entries = parsed
     left = top = 10 ** 9
     right = bottom = -1
-    tiles: list[_PicTile] = []
+    found = False
 
     for x, y, offset, frag_size in entries:
         if offset + _FRAG_HDR_SIZE > len(data):
             continue
         if spec.version == 2 and (frag_size is None or frag_size == 0):
             continue
-        frag_hdr = struct.unpack_from(_FRAG_HDR_FMT, data, offset)
-        tile_flags, op_verts, tr_verts, _align, frag_ox, frag_oy, tw, th = frag_hdr[:8]
-        mask_len = (op_verts + tr_verts) * 8
-        mask_start = offset + _FRAG_HDR_SIZE
-        mask_bytes = data[mask_start:mask_start + mask_len]
-        tiles.append(_PicTile(x, y, tw, th, tile_flags, op_verts, tr_verts, frag_ox, frag_oy, mask_bytes))
+        tw, th = struct.unpack_from("<HH", data, offset + 12)
         left, top = min(left, x), min(top, y)
         right, bottom = max(right, x + tw), max(bottom, y + th)
+        found = True
 
-    if not tiles:
+    if not found:
         return None
     right = min(right, hdr.canvas_w)
     bottom = min(bottom, hdr.canvas_h)
     return _PicLayout(
         hdr.canvas_w, hdr.canvas_h, hdr.origin_x, hdr.origin_y,
         left, top, right - left, bottom - top,
-        hdr.pid, hdr.hdr_flags, tuple(tiles),
+        hdr.pid, hdr.hdr_flags,
     )
 
 
@@ -780,16 +775,10 @@ def _pack_pic4(png_path: str, output_path: str, orig_data: bytes, spec: _Pic4Spe
             )
             return False
 
-    if layout is not None and layout.tiles:
-        tiles = [
-            _PicTile(
-                t.x - offset_x, t.y - offset_y, t.w, t.h,
-                t.tile_flags, t.op_verts, t.tr_verts, t.offset_x, t.offset_y, t.mask_bytes,
-            )
-            for t in layout.tiles
-        ]
-    else:
-        tiles = slice_entries(img, crop=not is_actual_size, canvas_w=canvas_w, canvas_h=canvas_h, offset_x=offset_x, offset_y=offset_y)
+    tiles = slice_entries(
+        img, crop=not is_actual_size,
+        canvas_w=canvas_w, canvas_h=canvas_h, offset_x=offset_x, offset_y=offset_y,
+    )
 
     fragments: list[_PackedFragment] = []
     pid_data = bytearray()
