@@ -277,7 +277,13 @@ def encode_dict_block(pixels: bytes, w: int, h: int, flags: int, do_swap: bool =
         for col in range(w):
             pos = (row * w + col) * 4
             a = pixels[pos + 3]
+            if alpha_bytes is not None:
+                alpha_bytes[row_off + col] = a
             if a == 0:
+                if not use_inline_alpha:
+                    # Separate alpha channel already stores 0; reuse slot 0 without consuming a palette entry.
+                    index_bytes[row_off + col] = 0
+                    continue
                 color = (0, 0, 0, 0)
             elif use_inline_alpha:
                 color = (pixels[pos], pixels[pos + 1], pixels[pos + 2], a)
@@ -291,8 +297,6 @@ def encode_dict_block(pixels: bytes, w: int, h: int, flags: int, do_swap: bool =
                 palette_map[color] = idx
                 palette_order.append(color)
             index_bytes[row_off + col] = idx
-            if alpha_bytes is not None:
-                alpha_bytes[row_off + col] = a
 
     palette_order.extend([(0, 0, 0, 0)] * (256 - len(palette_order)))
     palette_bytes = bytearray(1024)
@@ -662,6 +666,8 @@ def _remap_overlap_to_core_palette(pixels: bytes, w: int, h: int, use_inline_alp
             pos = row_off + x * 4
             a = pixels[pos + 3]
             if a == 0:
+                if not use_inline_alpha:
+                    continue
                 col = (0, 0, 0, 0)
             elif use_inline_alpha:
                 col = (pixels[pos], pixels[pos + 1], pixels[pos + 2], a)
@@ -671,6 +677,8 @@ def _remap_overlap_to_core_palette(pixels: bytes, w: int, h: int, use_inline_alp
             if len(core_set) > 256:
                 return None
 
+    if not core_set:
+        return None
     palette = list(core_set)
     out = bytearray(pixels)
     cache: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {}
@@ -681,6 +689,10 @@ def _remap_overlap_to_core_palette(pixels: bytes, w: int, h: int, use_inline_alp
             pos = row_off + x * 4
             a = out[pos + 3]
             if a == 0:
+                if use_inline_alpha and (0, 0, 0, 0) not in core_set:
+                    if len(core_set) >= 256:
+                        return None
+                    core_set.add((0, 0, 0, 0))
                 out[pos] = out[pos + 1] = out[pos + 2] = 0
                 continue
             key = (out[pos], out[pos + 1], out[pos + 2], a if use_inline_alpha else 255)
@@ -706,11 +718,13 @@ def _quantize_pic4_tile(tile_img: Image.Image, use_inline_alpha: bool) -> bytes:
     if use_inline_alpha:
         return imagequant.quantize_pil_image(tile_img, dithering_level=1.0, max_colors=256).convert("RGBA").tobytes()
 
-    # Separate-alpha tile (flags=2): quantize RGB only while preserving lossless 8-bit alpha.
+    # Separate-alpha tile (flags=2): quantize visible RGB only while preserving lossless 8-bit alpha.
     rgb_buf = bytearray(raw)
-    _zero_transparent_rgb(rgb_buf)
-    for i in range(3, len(rgb_buf), 4):
-        rgb_buf[i] = 255
+    for i in range(0, len(rgb_buf), 4):
+        if rgb_buf[i + 3] == 0:
+            rgb_buf[i] = rgb_buf[i + 1] = rgb_buf[i + 2] = 0
+        else:
+            rgb_buf[i + 3] = 255
     rgb_img = Image.frombytes("RGBA", (w, h), bytes(rgb_buf))
     q_rgb = bytearray(imagequant.quantize_pil_image(rgb_img, dithering_level=1.0, max_colors=256).convert("RGBA").tobytes())
     for i in range(3, len(q_rgb), 4):
